@@ -6,7 +6,7 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7 v7.3.0
-	github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12 v12.1.0
+	github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12 v12.2.0
 	github.com/containernetworking/cni v1.3.1
 	github.com/containernetworking/plugins v1.10.0
 	github.com/coreos/go-iptables v0.8.0
@@ -16,7 +16,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0
 	github.com/grpc-ecosystem/go-grpc-prometheus v1.2.0
-	github.com/onsi/ginkgo/v2 v2.34.0
+	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/spf13/cobra v1.10.2
@@ -37,9 +37,9 @@ require (
 	k8s.io/client-go v0.37.3
 	k8s.io/klog/v2 v2.140.0
 	k8s.io/kubernetes v1.37.3
-	sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.26.4
-	sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader v0.20.1
-	sigs.k8s.io/cloud-provider-azure/pkg/azclient/trace v0.26.3
+	sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.26.5
+	sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader v0.20.2
+	sigs.k8s.io/cloud-provider-azure/pkg/azclient/trace v0.26.4
 	sigs.k8s.io/controller-runtime v0.25.3
 )
 
