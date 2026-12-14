@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	egressgatewayv1alpha1 "github.com/Azure/kube-egress-gateway/api/v1alpha1"
@@ -25,27 +26,40 @@ import (
 )
 
 const (
-	testName      = "test"
-	testNamespace = "testns"
-	privK         = "GHuMwljFfqd2a7cs6BaUOmHflK23zME8VNvC5B37S3k="
-	pubK          = "aPxGwq8zERHQ3Q1cOZFdJ+cvJX5Ka4mLN38AyYKYF10="
+	testName         = "test"
+	testNamespace    = "testns"
+	gatewayNamespace = "gatewayns"
+	otherNamespace   = "otherns"
+	privK            = "GHuMwljFfqd2a7cs6BaUOmHflK23zME8VNvC5B37S3k="
+	pubK             = "aPxGwq8zERHQ3Q1cOZFdJ+cvJX5Ka4mLN38AyYKYF10="
 )
 
 var _ = Describe("StaticGatewayConfiguration controller in testenv", Ordered, func() {
 	var (
-		ctx       context.Context
-		cancel    context.CancelFunc
-		timeout   = time.Second * 10
-		interval  = time.Millisecond * 250
-		gwConfig  *egressgatewayv1alpha1.StaticGatewayConfiguration
-		namespace *corev1.Namespace
-		recorder  = record.NewFakeRecorder(10)
+		ctx        context.Context
+		cancel     context.CancelFunc
+		timeout    = time.Second * 10
+		interval   = time.Millisecond * 250
+		gwConfig   *egressgatewayv1alpha1.StaticGatewayConfiguration
+		namespace  *corev1.Namespace
+		gatewayNS  *corev1.Namespace
+		otherNS    *corev1.Namespace
+		k8sManager ctrl.Manager
+		recorder   = record.NewFakeRecorder(10)
 	)
 
 	BeforeAll(func() {
 		ctx, cancel = context.WithCancel(context.TODO())
-		k8sManager, err := ctrl.NewManager(cfg, ctrl.Options{
+		var err error
+		k8sManager, err = ctrl.NewManager(cfg, ctrl.Options{
 			Scheme: scheme.Scheme,
+			Cache: cache.Options{
+				ByObject: map[client.Object]cache.ByObject{
+					&corev1.Secret{}: {
+						Field: client.InNamespace(testNamespace).AsSelector(),
+					},
+				},
+			},
 		})
 		Expect(err).ToNot(HaveOccurred())
 
@@ -68,10 +82,19 @@ var _ = Describe("StaticGatewayConfiguration controller in testenv", Ordered, fu
 		}
 		Expect(k8sClient.Create(ctx, namespace)).ToNot(HaveOccurred())
 
+		gatewayNS = &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: gatewayNamespace},
+		}
+		Expect(k8sClient.Create(ctx, gatewayNS)).ToNot(HaveOccurred())
+		otherNS = &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: otherNamespace},
+		}
+		Expect(k8sClient.Create(ctx, otherNS)).ToNot(HaveOccurred())
+
 		gwConfig = &egressgatewayv1alpha1.StaticGatewayConfiguration{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      testName,
-				Namespace: testNamespace,
+				Namespace: gatewayNamespace,
 			},
 			Spec: egressgatewayv1alpha1.StaticGatewayConfigurationSpec{
 				GatewayVmssProfile: egressgatewayv1alpha1.GatewayVmssProfile{
@@ -88,6 +111,8 @@ var _ = Describe("StaticGatewayConfiguration controller in testenv", Ordered, fu
 
 	AfterAll(func() {
 		Expect(k8sClient.Delete(ctx, namespace)).ToNot(HaveOccurred())
+		Expect(k8sClient.Delete(ctx, gatewayNS)).ToNot(HaveOccurred())
+		Expect(k8sClient.Delete(ctx, otherNS)).ToNot(HaveOccurred())
 		cancel()
 	})
 
@@ -123,7 +148,7 @@ var _ = Describe("StaticGatewayConfiguration controller in testenv", Ordered, fu
 			gwNameLabel, foundNameLabel := labels[consts.OwningSGCNameLabel]
 			Expect(foundNSLabel).To(BeTrue())
 			Expect(foundNameLabel).To(BeTrue())
-			Expect(gwNSLabel).To(Equal(testNamespace))
+			Expect(gwNSLabel).To(Equal(gatewayNamespace))
 			Expect(gwNameLabel).To(Equal(testName))
 
 			Expect(len(secret.Data)).To(Equal(2))
@@ -135,6 +160,38 @@ var _ = Describe("StaticGatewayConfiguration controller in testenv", Ordered, fu
 			Expect(err).To(BeNil())
 			wgPublicKey := wgPrivateKey.PublicKey().String()
 			Expect(updatedGWConfig.Status.PublicKey).To(Equal(wgPublicKey))
+		})
+
+		It("should cache secrets only in the configured namespace", func() {
+			otherSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "outside-secret",
+					Namespace: otherNamespace,
+				},
+			}
+			Expect(k8sClient.Create(ctx, otherSecret)).To(Succeed())
+
+			Eventually(func() error {
+				return k8sClient.Get(ctx, client.ObjectKeyFromObject(otherSecret), &corev1.Secret{})
+			}, timeout, interval).Should(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(k8sManager.GetCache().Get(ctx, client.ObjectKeyFromObject(otherSecret), &corev1.Secret{}))
+			}, timeout, interval).Should(BeTrue())
+
+			Eventually(func() error {
+				updatedGWConfig := &egressgatewayv1alpha1.StaticGatewayConfiguration{}
+				if err := k8sManager.GetCache().Get(ctx, client.ObjectKeyFromObject(gwConfig), updatedGWConfig); err != nil {
+					return err
+				}
+				if updatedGWConfig.Status.PrivateKeySecretRef == nil ||
+					updatedGWConfig.Status.PrivateKeySecretRef.Namespace != testNamespace {
+					return errors.New("gateway configuration is not reconciled with a secret in the configured namespace")
+				}
+				return k8sManager.GetCache().Get(ctx, types.NamespacedName{
+					Namespace: updatedGWConfig.Status.PrivateKeySecretRef.Namespace,
+					Name:      updatedGWConfig.Status.PrivateKeySecretRef.Name,
+				}, &corev1.Secret{})
+			}, timeout, interval).Should(Succeed())
 		})
 
 		It("should create a new lbconfig", func() {
@@ -302,7 +359,7 @@ var _ = Describe("StaticGatewayConfiguration controller in testenv", Ordered, fu
 		It("should delete a new lbconfig", func() {
 			lbConfig := &egressgatewayv1alpha1.GatewayLBConfiguration{}
 			Eventually(func() bool {
-				return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: testName}, lbConfig))
+				return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Namespace: gatewayNamespace, Name: testName}, lbConfig))
 			}, timeout, interval).Should(BeTrue())
 		})
 	})

@@ -4,12 +4,14 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	goflag "flag"
 	"os"
 	"strconv"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -18,6 +20,8 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/policy/ratelimit"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -113,8 +117,13 @@ func initCloudConfig() {
 func startControllers(cmd *cobra.Command, args []string) {
 	var err error
 	var setupLog = ctrl.Log.WithName("setup")
+	if err := validateSecretNamespace(secretNamespace); err != nil {
+		setupLog.Error(err, "invalid secret namespace")
+		os.Exit(1)
+	}
 
 	options := ctrl.Options{
+		Cache:  secretCacheOptions(secretNamespace),
 		Scheme: scheme,
 		Metrics: metricsserver.Options{
 			BindAddress: ":" + strconv.Itoa(metricsPort),
@@ -205,6 +214,23 @@ func startControllers(cmd *cobra.Command, args []string) {
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
+	}
+}
+
+func validateSecretNamespace(namespace string) error {
+	if namespace == "" {
+		return errors.New("secret namespace must be set")
+	}
+	return nil
+}
+
+func secretCacheOptions(namespace string) cache.Options {
+	return cache.Options{
+		ByObject: map[client.Object]cache.ByObject{
+			&corev1.Secret{}: {
+				Field: client.InNamespace(namespace).AsSelector(),
+			},
+		},
 	}
 }
 
