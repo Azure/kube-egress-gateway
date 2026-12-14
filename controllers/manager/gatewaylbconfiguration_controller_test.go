@@ -185,6 +185,9 @@ var _ = Describe("GatewayLBConfiguration controller unit tests", func() {
 				lbConfig.Spec.GatewayNodepoolName = ""
 				vmss := &compute.VirtualMachineScaleSet{
 					ID: to.Ptr("test"),
+					Tags: map[string]*string{
+						consts.ResourceAllowedNamespacesTagKey: to.Ptr(testNamespace),
+					},
 					Properties: &compute.VirtualMachineScaleSetProperties{
 						UniqueID: to.Ptr("1234"),
 					},
@@ -194,6 +197,17 @@ var _ = Describe("GatewayLBConfiguration controller unit tests", func() {
 				foundVMSS, err := r.loadPool(context.Background(), lbConfig)
 				Expect(err).To(BeNil())
 				Expect(foundVMSS.GetUniqueID()).To(Equal(*vmss.Properties.UniqueID))
+			})
+
+			It("should reject a VMSS without namespace authorization", func() {
+				lbConfig.Spec.GatewayNodepoolName = ""
+				vmss := &compute.VirtualMachineScaleSet{ID: to.Ptr("test")}
+				mockVMSSClient := az.VmssClient.(*mock_virtualmachinescalesetclient.MockInterface)
+				mockVMSSClient.EXPECT().Get(gomock.Any(), "vmssRG", "vmss", gomock.Any()).Return(vmss, nil)
+
+				foundVMSS, err := r.loadPool(context.Background(), lbConfig)
+				Expect(foundVMSS).To(BeNil())
+				Expect(err).To(MatchError(ContainSubstring("is not authorized for namespace")))
 			})
 		})
 

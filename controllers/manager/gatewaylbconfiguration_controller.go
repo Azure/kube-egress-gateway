@@ -314,6 +314,11 @@ func (r *GatewayLBConfigurationReconciler) loadPool(
 		if err != nil {
 			return nil, err
 		}
+		if err := validateGatewayVMSSNamespaceAuthorization(
+			vmss, lbConfig.Spec.VmssResourceGroup, lbConfig.Spec.VmssName, lbConfig.Namespace,
+		); err != nil {
+			return nil, err
+		}
 		return &agentPoolVMSS{vmss: vmss}, nil
 	}
 	return nil, fmt.Errorf("gateway agent pool not found")

@@ -162,9 +162,18 @@ var _ = Describe("GatewayVMConfiguration controller unit tests", func() {
 						expectedErr: fmt.Errorf("failed to get vmss"),
 					},
 					{
-						desc:      "should return vmss from get",
-						vmss:      &compute.VirtualMachineScaleSet{Name: to.Ptr("testVMSS")},
+						desc: "should return vmss from get",
+						vmss: &compute.VirtualMachineScaleSet{
+							Name: to.Ptr("testVMSS"),
+							Tags: map[string]*string{consts.ResourceAllowedNamespacesTagKey: to.Ptr(testNamespace)},
+						},
 						expectGet: true,
+					},
+					{
+						desc:        "should reject vmss from get without namespace authorization",
+						vmss:        &compute.VirtualMachineScaleSet{Name: to.Ptr("testVMSS")},
+						expectGet:   true,
+						expectedErr: fmt.Errorf("gateway VMSS %s/%s is not authorized for namespace %s; add the namespace to the Azure resource tag %q", vmssRG, vmssName, testNamespace, consts.ResourceAllowedNamespacesTagKey),
 					},
 				}
 				for i, c := range tests {

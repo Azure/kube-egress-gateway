@@ -386,6 +386,11 @@ func (r *GatewayVMConfigurationReconciler) loadPool(
 		if err != nil {
 			return nil, 0, err
 		}
+		if err := validateGatewayVMSSNamespaceAuthorization(
+			vmss, vmConfig.Spec.VmssResourceGroup, vmConfig.Spec.VmssName, vmConfig.Namespace,
+		); err != nil {
+			return nil, 0, err
+		}
 		return NewAgentPoolVMSS(vmss, r.Client, r.AzureManager), vmConfig.Spec.PublicIpPrefixSize, nil
 	}
 	return nil, 0, fmt.Errorf("gateway VMSS not found")
@@ -395,16 +400,28 @@ func managedSubresourceName(vmConfig *egressgatewayv1alpha1.GatewayVMConfigurati
 	return consts.ManagedResourcePrefix + string(vmConfig.GetUID())
 }
 
-// isPublicIPPrefixAllowedForNamespace reports whether the BYO public IP prefix is authorized for the
-// given namespace by its administrator-set Azure tag. It fails closed: a prefix without the tag, or
-// whose tag does not list the namespace (or "*"), is not authorized.
-func isPublicIPPrefixAllowedForNamespace(tags map[string]*string, namespace string) bool {
+// isResourceAllowedForNamespace reports whether an Azure resource is authorized for the given
+// namespace by its administrator-set tag. Missing or non-matching tags are not authorized.
+func isResourceAllowedForNamespace(tags map[string]*string, namespace string) bool {
 	for key, tagVal := range tags {
-		if strings.EqualFold(key, consts.PublicIPPrefixAllowedNamespacesTagKey) {
+		if strings.EqualFold(key, consts.ResourceAllowedNamespacesTagKey) {
 			return config.IsNamespaceAllowedByTagValue(to.Val(tagVal), namespace)
 		}
 	}
 	return false
+}
+
+func validateGatewayVMSSNamespaceAuthorization(
+	vmss *compute.VirtualMachineScaleSet,
+	resourceGroup, name, namespace string,
+) error {
+	if vmss == nil || !isResourceAllowedForNamespace(vmss.Tags, namespace) {
+		return fmt.Errorf(
+			"gateway VMSS %s/%s is not authorized for namespace %s; add the namespace to the Azure resource tag %q",
+			resourceGroup, name, namespace, consts.ResourceAllowedNamespacesTagKey,
+		)
+	}
+	return nil
 }
 
 func isErrorNotFound(err error) bool {
@@ -442,7 +459,7 @@ func (r *GatewayVMConfigurationReconciler) ensurePublicIPPrefix(
 		if ipPrefix.Properties == nil {
 			return "", "", false, fmt.Errorf("public ip prefix(%s) has empty properties", vmConfig.Spec.PublicIpPrefixId)
 		}
-		if !isPublicIPPrefixAllowedForNamespace(ipPrefix.Tags, vmConfig.Namespace) {
+		if !isResourceAllowedForNamespace(ipPrefix.Tags, vmConfig.Namespace) {
 			if r.EnforceBYOPrefixAuthorization {
 				return "", "", false, fmt.Errorf("public ip prefix(%s) is not authorized for namespace %s", vmConfig.Spec.PublicIpPrefixId, vmConfig.Namespace)
 			}

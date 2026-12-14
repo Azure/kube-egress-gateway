@@ -113,7 +113,7 @@ func (cfg *CloudConfig) trimSpace() {
 }
 
 // IsNamespaceAllowedByTagValue reports whether the given namespace is authorized by the value of an
-// administrator-set public IP prefix allow tag. The value is a comma- or semicolon-separated list of
+// administrator-set resource allow tag. The value is a comma- or semicolon-separated list of
 // namespaces; "*" authorizes any namespace. Matching is case-insensitive and whitespace-trimmed. An
 // empty value authorizes nothing (fail-closed).
 func IsNamespaceAllowedByTagValue(tagValue, namespace string) bool {
