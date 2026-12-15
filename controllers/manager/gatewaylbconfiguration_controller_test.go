@@ -185,6 +185,9 @@ var _ = Describe("GatewayLBConfiguration controller unit tests", func() {
 				lbConfig.Spec.GatewayNodepoolName = ""
 				vmss := &compute.VirtualMachineScaleSet{
 					ID: to.Ptr("test"),
+					Tags: map[string]*string{
+						consts.ResourceAllowedNamespacesTagKey: to.Ptr(testNamespace),
+					},
 					Properties: &compute.VirtualMachineScaleSetProperties{
 						UniqueID: to.Ptr("1234"),
 					},
@@ -194,6 +197,17 @@ var _ = Describe("GatewayLBConfiguration controller unit tests", func() {
 				foundVMSS, err := r.loadPool(context.Background(), lbConfig)
 				Expect(err).To(BeNil())
 				Expect(foundVMSS.GetUniqueID()).To(Equal(*vmss.Properties.UniqueID))
+			})
+
+			It("should reject a VMSS without namespace authorization", func() {
+				lbConfig.Spec.GatewayNodepoolName = ""
+				vmss := &compute.VirtualMachineScaleSet{ID: to.Ptr("test")}
+				mockVMSSClient := az.VmssClient.(*mock_virtualmachinescalesetclient.MockInterface)
+				mockVMSSClient.EXPECT().Get(gomock.Any(), "vmssRG", "vmss", gomock.Any()).Return(vmss, nil)
+
+				foundVMSS, err := r.loadPool(context.Background(), lbConfig)
+				Expect(foundVMSS).To(BeNil())
+				Expect(err).To(MatchError(ContainSubstring("is not authorized for namespace")))
 			})
 		})
 
@@ -654,23 +668,28 @@ var _ = Describe("GatewayLBConfiguration controller unit tests", func() {
 				v.EXPECT().List(gomock.Any(), testRG).Return([]*compute.VirtualMachine{}, nil).AnyTimes()
 				cl = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(lbConfig).WithRuntimeObjects(gwConfig, lbConfig).Build()
 				r = &GatewayLBConfigurationReconciler{Client: cl, AzureManager: az, Recorder: recorder, LBProbePort: lbProbePort}
-				vmss := &compute.VirtualMachineScaleSet{
-					Properties: &compute.VirtualMachineScaleSetProperties{UniqueID: to.Ptr(testVMSSUID)},
-					Tags:       map[string]*string{consts.AKSNodepoolTagKey: to.Ptr("testgw")},
-				}
-				mockVMSSClient := az.VmssClient.(*mock_virtualmachinescalesetclient.MockInterface)
-				mockVMSSClient.EXPECT().List(gomock.Any(), testRG).Return([]*compute.VirtualMachineScaleSet{vmss}, nil)
 			})
 
-			It("should delete lb and lbConfig if lb does not need cleanup", func() {
+			It("should preserve shared resources when no owned rule exists", func() {
 				lb := getEmptyLB()
 				mockLoadBalancerClient := az.LoadBalancerClient.(*mock_loadbalancerclient.MockInterface)
 				mockLoadBalancerClient.EXPECT().Get(gomock.Any(), testLBRG, testLBName, gomock.Any()).Return(lb, nil)
-				mockLoadBalancerClient.EXPECT().Delete(gomock.Any(), testLBRG, testLBName).Return(nil)
 				_, reconcileErr = r.Reconcile(context.TODO(), req)
 				Expect(reconcileErr).To(BeNil())
 				getErr = getResource(cl, foundLBConfig)
 				Expect(apierrors.IsNotFound(getErr)).To(BeTrue())
+			})
+
+			It("should remove an unauthorized explicit configuration's rule without loading its VMSS", func() {
+				lbConfig.Spec.GatewayNodepoolName = ""
+				cl = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(lbConfig).WithRuntimeObjects(gwConfig, lbConfig).Build()
+				r.Client = cl
+				mockLoadBalancerClient := az.LoadBalancerClient.(*mock_loadbalancerclient.MockInterface)
+				mockLoadBalancerClient.EXPECT().Get(gomock.Any(), testLBRG, testLBName, gomock.Any()).Return(getExpectedLB(), nil)
+				mockLoadBalancerClient.EXPECT().Delete(gomock.Any(), testLBRG, testLBName).Return(nil)
+				_, reconcileErr = r.Reconcile(context.TODO(), req)
+				Expect(reconcileErr).NotTo(HaveOccurred())
+				Expect(apierrors.IsNotFound(getResource(cl, foundLBConfig))).To(BeTrue())
 			})
 
 			It("should delete lb and delete lbConfig", func() {
@@ -723,6 +742,29 @@ var _ = Describe("GatewayLBConfiguration controller unit tests", func() {
 				Expect(reconcileErr).To(BeNil())
 				getErr = getResource(cl, foundLBConfig)
 				Expect(apierrors.IsNotFound(getErr)).To(BeTrue())
+			})
+
+			It("should preserve a backend referenced by another rule even if its frontend is not shared", func() {
+				lb := getExpectedLB()
+				backendID := to.Val(lb.Properties.BackendAddressPools[0].ID)
+				lb.Properties.LoadBalancingRules = append(lb.Properties.LoadBalancingRules, &network.LoadBalancingRule{
+					Name: to.Ptr("other"),
+					Properties: &network.LoadBalancingRulePropertiesFormat{
+						BackendAddressPool: &network.SubResource{ID: to.Ptr(backendID)},
+					},
+				})
+				mockLoadBalancerClient := az.LoadBalancerClient.(*mock_loadbalancerclient.MockInterface)
+				mockLoadBalancerClient.EXPECT().Get(gomock.Any(), testLBRG, testLBName, gomock.Any()).Return(lb, nil)
+				mockLoadBalancerClient.EXPECT().CreateOrUpdate(gomock.Any(), testLBRG, testLBName, gomock.Any()).DoAndReturn(
+					func(_ context.Context, _, _ string, updated network.LoadBalancer) (*network.LoadBalancer, error) {
+						Expect(updated.Properties.FrontendIPConfigurations).To(BeEmpty())
+						Expect(updated.Properties.BackendAddressPools).To(HaveLen(1))
+						Expect(updated.Properties.LoadBalancingRules).To(HaveLen(1))
+						Expect(to.Val(updated.Properties.LoadBalancingRules[0].Name)).To(Equal("other"))
+						return &updated, nil
+					})
+				_, reconcileErr = r.Reconcile(context.TODO(), req)
+				Expect(reconcileErr).NotTo(HaveOccurred())
 			})
 		})
 

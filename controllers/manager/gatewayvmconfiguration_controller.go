@@ -297,6 +297,9 @@ func (r *GatewayVMConfigurationReconciler) ensureDeleted(
 		log.Info("vmConfig does not have finalizer, no additional cleanup needed")
 		return ctrl.Result{}, nil
 	}
+	if vmConfig.UID == "" {
+		return ctrl.Result{}, fmt.Errorf("cannot clean up gateway VM configuration without UID")
+	}
 
 	mc := metrics.NewMetricsContext(
 		os.Getenv(consts.PodNamespaceEnvKey),
@@ -308,15 +311,31 @@ func (r *GatewayVMConfigurationReconciler) ensureDeleted(
 	succeeded := false
 	defer func() { mc.ObserveControllerReconcileMetrics(succeeded) }()
 
-	pool, _, err := r.loadPool(ctx, vmConfig)
+	var pool GatewayPool
+	var err error
+	if vmConfig.Spec.GatewayNodepoolName == "" {
+		var vmss *compute.VirtualMachineScaleSet
+		vmss, err = r.GetVMSS(ctx, vmConfig.Spec.VmssResourceGroup, vmConfig.Spec.VmssName)
+		if err == nil && vmss != nil {
+			pool = NewAgentPoolVMSS(vmss, r.Client, r.AzureManager)
+		} else if err == nil {
+			err = fmt.Errorf("gateway VMSS %s/%s returned empty result", vmConfig.Spec.VmssResourceGroup, vmConfig.Spec.VmssName)
+		} else if isErrorNotFound(err) {
+			err = nil
+		}
+	} else {
+		pool, _, err = r.loadPool(ctx, vmConfig)
+	}
 	if err != nil {
 		log.Error(err, "failed to load node pool for vmConfig %s/%s", vmConfig.Namespace, vmConfig.Name)
 		return ctrl.Result{}, err
 	}
 
-	if _, err = pool.Reconcile(ctx, vmConfig, "", false); err != nil {
-		log.Error(err, "failed to reconcile VMSS")
-		return ctrl.Result{}, err
+	if pool != nil {
+		if _, err = pool.Reconcile(ctx, vmConfig, "", false); err != nil {
+			log.Error(err, "failed to reconcile VMSS")
+			return ctrl.Result{}, err
+		}
 	}
 
 	if err := r.ensurePublicIPPrefixDeleted(ctx, vmConfig); err != nil {
@@ -386,6 +405,11 @@ func (r *GatewayVMConfigurationReconciler) loadPool(
 		if err != nil {
 			return nil, 0, err
 		}
+		if err := validateGatewayVMSSNamespaceAuthorization(
+			vmss, vmConfig.Spec.VmssResourceGroup, vmConfig.Spec.VmssName, vmConfig.Namespace,
+		); err != nil {
+			return nil, 0, err
+		}
 		return NewAgentPoolVMSS(vmss, r.Client, r.AzureManager), vmConfig.Spec.PublicIpPrefixSize, nil
 	}
 	return nil, 0, fmt.Errorf("gateway VMSS not found")
@@ -395,16 +419,28 @@ func managedSubresourceName(vmConfig *egressgatewayv1alpha1.GatewayVMConfigurati
 	return consts.ManagedResourcePrefix + string(vmConfig.GetUID())
 }
 
-// isPublicIPPrefixAllowedForNamespace reports whether the BYO public IP prefix is authorized for the
-// given namespace by its administrator-set Azure tag. It fails closed: a prefix without the tag, or
-// whose tag does not list the namespace (or "*"), is not authorized.
-func isPublicIPPrefixAllowedForNamespace(tags map[string]*string, namespace string) bool {
+// isResourceAllowedForNamespace reports whether an Azure resource is authorized for the given
+// namespace by its administrator-set tag. Missing or non-matching tags are not authorized.
+func isResourceAllowedForNamespace(tags map[string]*string, namespace string) bool {
 	for key, tagVal := range tags {
-		if strings.EqualFold(key, consts.PublicIPPrefixAllowedNamespacesTagKey) {
+		if strings.EqualFold(key, consts.ResourceAllowedNamespacesTagKey) {
 			return config.IsNamespaceAllowedByTagValue(to.Val(tagVal), namespace)
 		}
 	}
 	return false
+}
+
+func validateGatewayVMSSNamespaceAuthorization(
+	vmss *compute.VirtualMachineScaleSet,
+	resourceGroup, name, namespace string,
+) error {
+	if vmss == nil || !isResourceAllowedForNamespace(vmss.Tags, namespace) {
+		return fmt.Errorf(
+			"gateway VMSS %s/%s is not authorized for namespace %s; add the namespace to the Azure resource tag %q",
+			resourceGroup, name, namespace, consts.ResourceAllowedNamespacesTagKey,
+		)
+	}
+	return nil
 }
 
 func isErrorNotFound(err error) bool {
@@ -442,7 +478,7 @@ func (r *GatewayVMConfigurationReconciler) ensurePublicIPPrefix(
 		if ipPrefix.Properties == nil {
 			return "", "", false, fmt.Errorf("public ip prefix(%s) has empty properties", vmConfig.Spec.PublicIpPrefixId)
 		}
-		if !isPublicIPPrefixAllowedForNamespace(ipPrefix.Tags, vmConfig.Namespace) {
+		if !isResourceAllowedForNamespace(ipPrefix.Tags, vmConfig.Namespace) {
 			if r.EnforceBYOPrefixAuthorization {
 				return "", "", false, fmt.Errorf("public ip prefix(%s) is not authorized for namespace %s", vmConfig.Spec.PublicIpPrefixId, vmConfig.Namespace)
 			}
@@ -517,6 +553,14 @@ func (r *GatewayVMConfigurationReconciler) ensurePublicIPPrefixDeleted(
 	}
 
 	if prefix.Properties != nil {
+		if vmConfig.Spec.GatewayNodepoolName == "" && len(prefix.Properties.PublicIPAddresses) > 0 {
+			log.Info(
+				"Retaining managed public IP prefix because associated public IP ownership cannot be verified; continuing configuration deletion",
+				"publicIpPrefixName", publicIpPrefixName,
+				"associatedPublicIPCount", len(prefix.Properties.PublicIPAddresses),
+			)
+			return nil
+		}
 		// in VM agent pools, the individual public IPs associated to the prefix are not
 		// managed for us when the ipConfig is deleted. Before being able to delete the prefix,
 		// we have to ensure the public IPs are deleted otherwise ARM will return a InUsePublicIpPrefixCannotBeDeleted error
@@ -645,7 +689,7 @@ func (r *agentPoolVMSS) reconcileVMSSVM(
 	// check ProvisioningState
 	if vm.Properties.ProvisioningState != nil && !strings.EqualFold(to.Val(vm.Properties.ProvisioningState), "Succeeded") {
 		logger.Info(fmt.Sprintf("VMSS instance ProvisioningState %q", to.Val(vm.Properties.ProvisioningState)))
-		if strings.EqualFold(to.Val(vm.Properties.ProvisioningState), "Failed") {
+		if wantIPConfig && strings.EqualFold(to.Val(vm.Properties.ProvisioningState), "Failed") {
 			forceUpdate = true
 			logger.Info(fmt.Sprintf("Force update for unexpected VMSS instance ProvisioningState:%q", to.Val(vm.Properties.ProvisioningState)))
 		}
@@ -770,7 +814,10 @@ func (r *agentPoolVMSS) reconcileVMSSNetworkInterface(
 	interfaces []*compute.VirtualMachineScaleSetNetworkConfiguration,
 ) (bool, error) {
 	log := log.FromContext(ctx)
-	expectedConfig := r.getExpectedIPConfig(ipConfigName, ipPrefixID, interfaces)
+	var expectedConfig *compute.VirtualMachineScaleSetIPConfiguration
+	if wantIPConfig {
+		expectedConfig = r.getExpectedIPConfig(ipConfigName, ipPrefixID, interfaces)
+	}
 	var primaryNic *compute.VirtualMachineScaleSetNetworkConfiguration
 	needUpdate := false
 	foundConfig := false
@@ -779,8 +826,11 @@ func (r *agentPoolVMSS) reconcileVMSSNetworkInterface(
 		if nic.Properties != nil && to.Val(nic.Properties.Primary) {
 			primaryNic = nic
 			for i, ipConfig := range nic.Properties.IPConfigurations {
-				if to.Val(ipConfig.Name) == ipConfigName {
+				if ipConfig != nil && to.Val(ipConfig.Name) == ipConfigName {
 					if !wantIPConfig {
+						if ipConfig.Properties != nil && to.Val(ipConfig.Properties.Primary) {
+							return false, fmt.Errorf("refusing to delete primary IP configuration %s", ipConfigName)
+						}
 						log.Info("Found unwanted ipConfig, dropping")
 						nic.Properties.IPConfigurations = append(nic.Properties.IPConfigurations[:i], nic.Properties.IPConfigurations[i+1:]...)
 						needUpdate = true
@@ -808,7 +858,10 @@ func (r *agentPoolVMSS) reconcileVMSSNetworkInterface(
 		needUpdate = true
 	}
 
-	changed, err := r.reconcileLbBackendPool(lbBackendpoolID, primaryNic)
+	if !wantIPConfig && !needUpdate {
+		return false, nil
+	}
+	changed, err := r.reconcileLbBackendPool(lbBackendpoolID, primaryNic, wantIPConfig)
 	if err != nil {
 		return false, err
 	}
@@ -820,6 +873,7 @@ func (r *agentPoolVMSS) reconcileVMSSNetworkInterface(
 func (r *agentPoolVMSS) reconcileLbBackendPool(
 	lbBackendpoolID string,
 	primaryNic *compute.VirtualMachineScaleSetNetworkConfiguration,
+	allowAdd bool,
 ) (needUpdate bool, err error) {
 	if primaryNic == nil {
 		return false, fmt.Errorf("vmss(vm) primary network interface not found")
@@ -847,7 +901,7 @@ func (r *agentPoolVMSS) reconcileLbBackendPool(
 					}
 				}
 			}
-			if !needBackendPool {
+			if !needBackendPool || !allowAdd {
 				return false, nil
 			}
 			backendPools = append(backendPools, &compute.SubResource{ID: to.Ptr(lbBackendpoolID)})

@@ -162,9 +162,18 @@ var _ = Describe("GatewayVMConfiguration controller unit tests", func() {
 						expectedErr: fmt.Errorf("failed to get vmss"),
 					},
 					{
-						desc:      "should return vmss from get",
-						vmss:      &compute.VirtualMachineScaleSet{Name: to.Ptr("testVMSS")},
+						desc: "should return vmss from get",
+						vmss: &compute.VirtualMachineScaleSet{
+							Name: to.Ptr("testVMSS"),
+							Tags: map[string]*string{consts.ResourceAllowedNamespacesTagKey: to.Ptr(testNamespace)},
+						},
 						expectGet: true,
+					},
+					{
+						desc:        "should reject vmss from get without namespace authorization",
+						vmss:        &compute.VirtualMachineScaleSet{Name: to.Ptr("testVMSS")},
+						expectGet:   true,
+						expectedErr: fmt.Errorf("gateway VMSS %s/%s is not authorized for namespace %s; add the namespace to the Azure resource tag %q", vmssRG, vmssName, testNamespace, consts.ResourceAllowedNamespacesTagKey),
 					},
 				}
 				for i, c := range tests {
@@ -442,6 +451,22 @@ var _ = Describe("GatewayVMConfiguration controller unit tests", func() {
 
 				err := r.ensurePublicIPPrefixDeleted(context.TODO(), vmConfig)
 				Expect(err).To(BeNil())
+			})
+
+			It("should retain explicit VMSS prefixes with associated IPs it cannot verify", func() {
+				vmConfig.Spec.GatewayNodepoolName = ""
+				prefix := &network.PublicIPPrefix{
+					Properties: &network.PublicIPPrefixPropertiesFormat{
+						PublicIPAddresses: []*network.ReferencedPublicIPAddress{
+							{ID: to.Ptr("/subscriptions/testSub/resourceGroups/testRG/providers/Microsoft.Network/publicIPAddresses/unrelated")},
+						},
+					},
+				}
+				mockPublicIPPrefixClient := az.PublicIPPrefixClient.(*mock_publicipprefixclient.MockInterface)
+				mockPublicIPPrefixClient.EXPECT().Get(gomock.Any(), testRG, "egressgateway-testUID", gomock.Any()).Return(prefix, nil)
+				mockPublicIPPrefixClient.EXPECT().Delete(gomock.Any(), testRG, "egressgateway-testUID").Times(0)
+				err := r.ensurePublicIPPrefixDeleted(context.TODO(), vmConfig)
+				Expect(err).NotTo(HaveOccurred())
 			})
 
 			It("should return error when deleting associated public IP fails", func() {
@@ -875,11 +900,22 @@ var _ = Describe("GatewayVMConfiguration controller unit tests", func() {
 			It("should do nothing if vmss and vm does not have ipConfig when reconciling deletion", func() {
 				existingVMSS := getEmptyVMSS()
 				existingVM := getEmptyVMSSVM()
+				existingVM.Properties.ProvisioningState = to.Ptr("Failed")
 				vms := []*compute.VirtualMachineScaleSetVM{existingVM}
 				mockVMSSVMClient := az.VmssVMClient.(*mock_virtualmachinescalesetvmclient.MockInterface)
 				mockVMSSVMClient.EXPECT().List(gomock.Any(), vmssRG, vmssName).Return(vms, nil)
 				_, err := poolVMSS.reconcileVMSS(context.TODO(), vmConfig, existingVMSS, "prefix", false)
 				Expect(err).To(BeNil())
+			})
+
+			It("should refuse to remove a primary IP configuration", func() {
+				vmss := getEmptyVMSS()
+				interfaces := vmss.Properties.VirtualMachineProfile.NetworkProfile.NetworkInterfaceConfigurations
+				interfaces[0].Properties.IPConfigurations[0].Name = to.Ptr("egressgateway-testUID")
+				changed, err := poolVMSS.reconcileVMSSNetworkInterface(context.TODO(), "egressgateway-testUID", "", "", false, interfaces)
+				Expect(changed).To(BeFalse())
+				Expect(err).To(MatchError(ContainSubstring("refusing to delete primary IP configuration")))
+				Expect(interfaces[0].Properties.IPConfigurations).To(HaveLen(1))
 			})
 
 			It("should configure vmss and vm without publicIPConfiguration and return vmss instance private IPs when ipPrefixID is empty", func() {
@@ -1540,6 +1576,97 @@ var _ = Describe("GatewayVMConfiguration controller unit tests", func() {
 				Expect(reconcileErr).To(BeNil())
 				getErr = getResource(cl, foundVMConfig)
 				Expect(apierrors.IsNotFound(getErr)).To(BeTrue())
+			})
+
+			It("should delete an unauthorized explicit VMSS configuration without changing unrelated network settings", func() {
+				vmConfig.Spec.GatewayNodepoolName = ""
+				cl = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(vmConfig).WithRuntimeObjects(gwConfig, vmConfig).Build()
+				r.Client = cl
+				vmss := getEmptyVMSS()
+				configs := &vmss.Properties.VirtualMachineProfile.NetworkProfile.NetworkInterfaceConfigurations[0].Properties.IPConfigurations
+				(*configs)[0].Properties.LoadBalancerBackendAddressPools = []*compute.SubResource{
+					{ID: az.GetLBBackendAddressPoolID(testVMSSUID)},
+				}
+				*configs = append(*configs, &compute.VirtualMachineScaleSetIPConfiguration{Name: to.Ptr("egressgateway-other")})
+				mockVMSSClient := az.VmssClient.(*mock_virtualmachinescalesetclient.MockInterface)
+				mockVMSSClient.EXPECT().Get(gomock.Any(), vmssRG, vmssName, gomock.Any()).Return(vmss, nil)
+				mockVMSSVMClient := az.VmssVMClient.(*mock_virtualmachinescalesetvmclient.MockInterface)
+				instance := getEmptyVMSSVM()
+				instance.Properties.ProvisioningState = to.Ptr("Failed")
+				mockVMSSVMClient.EXPECT().List(gomock.Any(), vmssRG, vmssName).Return([]*compute.VirtualMachineScaleSetVM{instance}, nil)
+				mockPublicIPPrefixClient := az.PublicIPPrefixClient.(*mock_publicipprefixclient.MockInterface)
+				mockPublicIPPrefixClient.EXPECT().Get(gomock.Any(), testRG, "egressgateway-testUID", gomock.Any()).Return(nil, &azcore.ResponseError{StatusCode: http.StatusNotFound})
+				_, reconcileErr = r.Reconcile(context.TODO(), req)
+				Expect(reconcileErr).NotTo(HaveOccurred())
+				Expect(apierrors.IsNotFound(getResource(cl, foundVMConfig))).To(BeTrue())
+			})
+
+			It("should remove the finalizer and preserve unverified public IPs when deleting explicit VMSS config", func() {
+				vmConfig.Spec.GatewayNodepoolName = ""
+				cl = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(vmConfig).WithRuntimeObjects(gwConfig, vmConfig).Build()
+				r.Client = cl
+
+				mockVMSSClient := az.VmssClient.(*mock_virtualmachinescalesetclient.MockInterface)
+				mockVMSSClient.EXPECT().Get(gomock.Any(), vmssRG, vmssName, gomock.Any()).Return(getEmptyVMSS(), nil)
+				mockVMSSVMClient := az.VmssVMClient.(*mock_virtualmachinescalesetvmclient.MockInterface)
+				mockVMSSVMClient.EXPECT().List(gomock.Any(), vmssRG, vmssName).Return([]*compute.VirtualMachineScaleSetVM{}, nil)
+				mockPublicIPPrefixClient := az.PublicIPPrefixClient.(*mock_publicipprefixclient.MockInterface)
+				mockPublicIPPrefixClient.EXPECT().Get(gomock.Any(), testRG, "egressgateway-testUID", gomock.Any()).Return(
+					&network.PublicIPPrefix{
+						Properties: &network.PublicIPPrefixPropertiesFormat{
+							PublicIPAddresses: []*network.ReferencedPublicIPAddress{
+								{ID: to.Ptr("/subscriptions/testSub/resourceGroups/testRG/providers/Microsoft.Network/publicIPAddresses/unverified")},
+							},
+						},
+					}, nil,
+				)
+				mockPublicIPPrefixClient.EXPECT().Delete(gomock.Any(), testRG, "egressgateway-testUID").Times(0)
+				mockPublicIPAddressClient := az.PublicIPClient.(*mock_publicipaddressclient.MockInterface)
+				mockPublicIPAddressClient.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+				_, reconcileErr = r.Reconcile(context.TODO(), req)
+				Expect(reconcileErr).NotTo(HaveOccurred())
+				Expect(apierrors.IsNotFound(getResource(cl, foundVMConfig))).To(BeTrue())
+			})
+
+			It("should remove only the configuration's IP config after authorization is revoked", func() {
+				vmConfig.Spec.GatewayNodepoolName = ""
+				cl = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(vmConfig).WithRuntimeObjects(gwConfig, vmConfig).Build()
+				r.Client = cl
+				vmss := getConfiguredVMSSWithNameAndUID()
+				nic := vmss.Properties.VirtualMachineProfile.NetworkProfile.NetworkInterfaceConfigurations[0]
+				other := &compute.VirtualMachineScaleSetIPConfiguration{Name: to.Ptr("egressgateway-other")}
+				nic.Properties.IPConfigurations = append(nic.Properties.IPConfigurations, other)
+				mockVMSSClient := az.VmssClient.(*mock_virtualmachinescalesetclient.MockInterface)
+				mockVMSSClient.EXPECT().Get(gomock.Any(), vmssRG, vmssName, gomock.Any()).Return(vmss, nil)
+				mockVMSSClient.EXPECT().CreateOrUpdate(gomock.Any(), vmssRG, vmssName, gomock.Any()).DoAndReturn(
+					func(_ context.Context, _, _ string, updated compute.VirtualMachineScaleSet) (*compute.VirtualMachineScaleSet, error) {
+						configs := updated.Properties.VirtualMachineProfile.NetworkProfile.NetworkInterfaceConfigurations[0].Properties.IPConfigurations
+						Expect(configs).To(HaveLen(2))
+						Expect(to.Val(configs[1].Name)).To(Equal("egressgateway-other"))
+						Expect(configs[0].Properties.LoadBalancerBackendAddressPools).To(HaveLen(1))
+						return &updated, nil
+					})
+				mockVMSSVMClient := az.VmssVMClient.(*mock_virtualmachinescalesetvmclient.MockInterface)
+				mockVMSSVMClient.EXPECT().List(gomock.Any(), vmssRG, vmssName).Return([]*compute.VirtualMachineScaleSetVM{}, nil)
+				mockPublicIPPrefixClient := az.PublicIPPrefixClient.(*mock_publicipprefixclient.MockInterface)
+				mockPublicIPPrefixClient.EXPECT().Get(gomock.Any(), testRG, "egressgateway-testUID", gomock.Any()).Return(nil, &azcore.ResponseError{StatusCode: http.StatusNotFound})
+				_, reconcileErr = r.Reconcile(context.TODO(), req)
+				Expect(reconcileErr).NotTo(HaveOccurred())
+				Expect(apierrors.IsNotFound(getResource(cl, foundVMConfig))).To(BeTrue())
+			})
+
+			It("should delete an explicit configuration when its VMSS no longer exists", func() {
+				vmConfig.Spec.GatewayNodepoolName = ""
+				cl = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(vmConfig).WithRuntimeObjects(gwConfig, vmConfig).Build()
+				r.Client = cl
+				mockVMSSClient := az.VmssClient.(*mock_virtualmachinescalesetclient.MockInterface)
+				mockVMSSClient.EXPECT().Get(gomock.Any(), vmssRG, vmssName, gomock.Any()).Return(nil, &azcore.ResponseError{StatusCode: http.StatusNotFound})
+				mockPublicIPPrefixClient := az.PublicIPPrefixClient.(*mock_publicipprefixclient.MockInterface)
+				mockPublicIPPrefixClient.EXPECT().Get(gomock.Any(), testRG, "egressgateway-testUID", gomock.Any()).Return(nil, &azcore.ResponseError{StatusCode: http.StatusNotFound})
+				_, reconcileErr = r.Reconcile(context.TODO(), req)
+				Expect(reconcileErr).NotTo(HaveOccurred())
+				Expect(apierrors.IsNotFound(getResource(cl, foundVMConfig))).To(BeTrue())
 			})
 		})
 
