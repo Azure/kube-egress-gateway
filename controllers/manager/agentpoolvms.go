@@ -214,34 +214,13 @@ func (r *agentPoolVMs) reconcileNIC(
 		needUpdate = true
 	}
 
-	missingLB := true
-
-	for i := range nic.Properties.IPConfigurations {
-		ipConfig := nic.Properties.IPConfigurations[i]
-		if ipConfig == nil || ipConfig.Properties == nil || !to.Val(ipConfig.Properties.Primary) {
-			continue
-		}
-
-		for j := range ipConfig.Properties.LoadBalancerBackendAddressPools {
-			pool := ipConfig.Properties.LoadBalancerBackendAddressPools[j]
-			if pool == nil {
-				continue
-			}
-			if strings.EqualFold(to.Val(pool.ID), lbBackendpoolID) {
-				missingLB = false
-			}
-		}
-
-		if missingLB {
-			if ipConfig.Properties.LoadBalancerBackendAddressPools == nil {
-				ipConfig.Properties.LoadBalancerBackendAddressPools = make([]*network.BackendAddressPool, 0)
-			}
-
-			ipConfig.Properties.LoadBalancerBackendAddressPools = append(ipConfig.Properties.LoadBalancerBackendAddressPools, &network.BackendAddressPool{ID: to.Ptr(lbBackendpoolID)})
-		}
+	backendPoolChanged, err := reconcileNICBackendPool(nic.Properties.IPConfigurations, lbBackendpoolID, wantIPConfig)
+	if err != nil {
+		return "", err
 	}
+	needUpdate = needUpdate || backendPoolChanged
 
-	if needUpdate || forceUpdate || missingLB {
+	if needUpdate || forceUpdate {
 		b, _ = json.Marshal(nic)
 		logger.Info("updating nic", "after", string(b))
 		if !needUpdate && forceUpdate {
@@ -285,6 +264,56 @@ func (r *agentPoolVMs) reconcileNIC(
 	vmConfig.Status.GatewayVMProfiles = append(vmConfig.Status.GatewayVMProfiles, vmprofile)
 
 	return ipCfg.secondaryIP, nil
+}
+
+func reconcileNICBackendPool(ipConfigurations []*network.InterfaceIPConfiguration, backendPoolID string, allowAdd bool) (bool, error) {
+	var primaryIPConfig *network.InterfaceIPConfiguration
+	needsBackendPool := false
+	for _, ipConfig := range ipConfigurations {
+		if ipConfig == nil {
+			continue
+		}
+		if strings.HasPrefix(to.Val(ipConfig.Name), consts.ManagedResourcePrefix) {
+			needsBackendPool = true
+		}
+		if ipConfig.Properties != nil && to.Val(ipConfig.Properties.Primary) {
+			primaryIPConfig = ipConfig
+		}
+	}
+	if primaryIPConfig == nil || primaryIPConfig.Properties == nil {
+		return false, fmt.Errorf("primary IP configuration not found")
+	}
+
+	backendPools := primaryIPConfig.Properties.LoadBalancerBackendAddressPools
+	found := false
+	for _, backendPool := range backendPools {
+		if backendPool != nil && strings.EqualFold(to.Val(backendPool.ID), backendPoolID) {
+			found = true
+			break
+		}
+	}
+	if needsBackendPool {
+		// Deletion must not attach the NIC to a pool that may no longer exist.
+		if found || !allowAdd {
+			return false, nil
+		}
+		primaryIPConfig.Properties.LoadBalancerBackendAddressPools = append(
+			backendPools, &network.BackendAddressPool{ID: to.Ptr(backendPoolID)},
+		)
+		return true, nil
+	}
+	if !found {
+		return false, nil
+	}
+
+	poolsWithoutGateway := make([]*network.BackendAddressPool, 0, len(backendPools))
+	for _, backendPool := range backendPools {
+		if backendPool == nil || !strings.EqualFold(to.Val(backendPool.ID), backendPoolID) {
+			poolsWithoutGateway = append(poolsWithoutGateway, backendPool)
+		}
+	}
+	primaryIPConfig.Properties.LoadBalancerBackendAddressPools = poolsWithoutGateway
+	return true, nil
 }
 
 func (a *agentPoolVMs) buildPublicIPName(id string, val string) (string, error) {
