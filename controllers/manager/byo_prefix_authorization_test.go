@@ -25,22 +25,22 @@ import (
 	"github.com/Azure/kube-egress-gateway/pkg/utils/to"
 )
 
-func TestPublicIPPrefixAuthorizationTagKeyCaseInsensitive(t *testing.T) {
+func TestResourceAuthorizationTagKeyCaseInsensitive(t *testing.T) {
 	for _, key := range []string{
-		consts.PublicIPPrefixAllowedNamespacesTagKey,
-		strings.ToUpper(consts.PublicIPPrefixAllowedNamespacesTagKey),
+		consts.ResourceAllowedNamespacesTagKey,
+		strings.ToUpper(consts.ResourceAllowedNamespacesTagKey),
 		"Kube-Egress-Gateway-Allowed-Namespaces",
 	} {
 		t.Run(key, func(t *testing.T) {
-			require.True(t, isPublicIPPrefixAllowedForNamespace(map[string]*string{key: to.Ptr("tenant")}, "tenant"))
-			require.True(t, isPublicIPPrefixAllowedForNamespace(map[string]*string{key: to.Ptr("*")}, "tenant"))
-			require.False(t, isPublicIPPrefixAllowedForNamespace(map[string]*string{key: to.Ptr("other")}, "tenant"))
-			require.False(t, isPublicIPPrefixAllowedForNamespace(map[string]*string{key: nil}, "tenant"))
-			require.False(t, isPublicIPPrefixAllowedForNamespace(map[string]*string{key: to.Ptr("")}, "tenant"))
+			require.True(t, isResourceAllowedForNamespace(map[string]*string{key: to.Ptr("tenant")}, "tenant"))
+			require.True(t, isResourceAllowedForNamespace(map[string]*string{key: to.Ptr("*")}, "tenant"))
+			require.False(t, isResourceAllowedForNamespace(map[string]*string{key: to.Ptr("other")}, "tenant"))
+			require.False(t, isResourceAllowedForNamespace(map[string]*string{key: nil}, "tenant"))
+			require.False(t, isResourceAllowedForNamespace(map[string]*string{key: to.Ptr("")}, "tenant"))
 		})
 	}
-	require.False(t, isPublicIPPrefixAllowedForNamespace(nil, "tenant"))
-	require.False(t, isPublicIPPrefixAllowedForNamespace(map[string]*string{"unrelated": to.Ptr("*")}, "tenant"))
+	require.False(t, isResourceAllowedForNamespace(nil, "tenant"))
+	require.False(t, isResourceAllowedForNamespace(map[string]*string{"unrelated": to.Ptr("*")}, "tenant"))
 }
 
 type byoPrefixEventRecorder struct {

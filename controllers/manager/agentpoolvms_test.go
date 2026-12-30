@@ -7,8 +7,129 @@ import (
 
 	network "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
 
+	"github.com/Azure/kube-egress-gateway/pkg/consts"
 	"github.com/Azure/kube-egress-gateway/pkg/utils/to"
 )
+
+func TestReconcileNICBackendPool(t *testing.T) {
+	const backendPoolID = "/subscriptions/test/loadBalancers/lb/backendAddressPools/gateway"
+	const otherBackendPoolID = "/subscriptions/test/loadBalancers/lb/backendAddressPools/other"
+
+	tests := []struct {
+		name               string
+		ipConfigurations   []*network.InterfaceIPConfiguration
+		allowAdd           bool
+		wantChanged        bool
+		wantGatewayBackend bool
+		wantOtherBackend   bool
+	}{
+		{
+			name: "removes backend membership after last gateway configuration is deleted",
+			ipConfigurations: []*network.InterfaceIPConfiguration{
+				primaryIPConfiguration(backendPoolID, otherBackendPoolID),
+			},
+			wantChanged:        true,
+			wantGatewayBackend: false,
+			wantOtherBackend:   true,
+		},
+		{
+			name: "keeps backend membership while another gateway configuration remains",
+			ipConfigurations: []*network.InterfaceIPConfiguration{
+				primaryIPConfiguration(backendPoolID),
+				{
+					Name: to.Ptr(consts.ManagedResourcePrefix + "another-uid"),
+					Properties: &network.InterfaceIPConfigurationPropertiesFormat{
+						Primary: to.Ptr(false),
+					},
+				},
+			},
+			wantChanged:        false,
+			wantGatewayBackend: true,
+		},
+		{
+			name: "adds backend membership when a gateway configuration needs it",
+			ipConfigurations: []*network.InterfaceIPConfiguration{
+				primaryIPConfiguration(otherBackendPoolID),
+				{
+					Name: to.Ptr(consts.ManagedResourcePrefix + "uid"),
+					Properties: &network.InterfaceIPConfigurationPropertiesFormat{
+						Primary: to.Ptr(false),
+					},
+				},
+			},
+			allowAdd:           true,
+			wantChanged:        true,
+			wantGatewayBackend: true,
+			wantOtherBackend:   true,
+		},
+		{
+			name: "does not add backend membership during deletion",
+			ipConfigurations: []*network.InterfaceIPConfiguration{
+				primaryIPConfiguration(otherBackendPoolID),
+				{
+					Name: to.Ptr(consts.ManagedResourcePrefix + "another-uid"),
+					Properties: &network.InterfaceIPConfigurationPropertiesFormat{
+						Primary: to.Ptr(false),
+					},
+				},
+			},
+			wantChanged:        false,
+			wantGatewayBackend: false,
+			wantOtherBackend:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			changed, err := reconcileNICBackendPool(tt.ipConfigurations, backendPoolID, tt.allowAdd)
+			if err != nil {
+				t.Fatalf("reconcileNICBackendPool() error = %v", err)
+			}
+			if changed != tt.wantChanged {
+				t.Errorf("reconcileNICBackendPool() changed = %t, want %t", changed, tt.wantChanged)
+			}
+
+			var primary *network.InterfaceIPConfiguration
+			for _, ipConfig := range tt.ipConfigurations {
+				if ipConfig != nil && ipConfig.Properties != nil && to.Val(ipConfig.Properties.Primary) {
+					primary = ipConfig
+					break
+				}
+			}
+			if primary == nil {
+				t.Fatal("test setup has no primary IP configuration")
+			}
+			gotGatewayBackend, gotOtherBackend := false, false
+			for _, pool := range primary.Properties.LoadBalancerBackendAddressPools {
+				if pool == nil {
+					continue
+				}
+				gotGatewayBackend = gotGatewayBackend || to.Val(pool.ID) == backendPoolID
+				gotOtherBackend = gotOtherBackend || to.Val(pool.ID) == otherBackendPoolID
+			}
+			if gotGatewayBackend != tt.wantGatewayBackend {
+				t.Errorf("gateway backend membership = %t, want %t", gotGatewayBackend, tt.wantGatewayBackend)
+			}
+			if gotOtherBackend != tt.wantOtherBackend {
+				t.Errorf("other backend membership = %t, want %t", gotOtherBackend, tt.wantOtherBackend)
+			}
+		})
+	}
+}
+
+func primaryIPConfiguration(backendPoolIDs ...string) *network.InterfaceIPConfiguration {
+	backendPools := make([]*network.BackendAddressPool, 0, len(backendPoolIDs))
+	for _, id := range backendPoolIDs {
+		backendPools = append(backendPools, &network.BackendAddressPool{ID: to.Ptr(id)})
+	}
+	return &network.InterfaceIPConfiguration{
+		Name: to.Ptr("primary"),
+		Properties: &network.InterfaceIPConfigurationPropertiesFormat{
+			Primary:                         to.Ptr(true),
+			LoadBalancerBackendAddressPools: backendPools,
+		},
+	}
+}
 
 func TestDifferentNIC(t *testing.T) {
 	tests := []struct {
